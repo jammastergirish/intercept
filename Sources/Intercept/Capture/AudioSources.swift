@@ -135,7 +135,9 @@ final class SystemAudioTap {
                                               mScope: kAudioObjectPropertyScopeGlobal,
                                               mElement: kAudioObjectPropertyElementMain)
         try check(AudioObjectGetPropertyData(tapID, &addr, 0, nil, &size, &asbd), "read the tap format")
-        tapFormat = AVAudioFormat(streamDescription: &asbd)
+        tapFormat = readTapFormat()
+        resetRateTracking()
+        watchFormat()
 
         let outputUID = try Self.defaultOutputUID()
         let description: [String: Any] = [
@@ -166,19 +168,132 @@ final class SystemAudioTap {
             if let procID { AudioDeviceDestroyIOProcID(aggregateID, procID) }
             AudioHardwareDestroyAggregateDevice(aggregateID)
         }
+        if let formatListener, tapID != kAudioObjectUnknown {
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal,
+                                                  mElement: kAudioObjectPropertyElementMain)
+            AudioObjectRemovePropertyListenerBlock(tapID, &addr, queue, formatListener)
+        }
+        formatListener = nil
         if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
         procID = nil
         aggregateID = AudioObjectID(kAudioObjectUnknown)
         tapID = AudioObjectID(kAudioObjectUnknown)
     }
 
+    // MARK: Following the real sample rate
+    //
+    // During a video call, the app's echo cancellation can make the tap deliver
+    // sound at a lower rate (24 kHz has been seen) while still declaring 48 kHz.
+    // Read at the wrong rate, each piece plays at double speed and the rest of
+    // the time is filled with silence: the other person sounds scrambled. So we
+    // count the samples that actually arrive against the clock, and when that
+    // disagrees with the declared rate for two half-second windows running, we
+    // switch to the nearest standard rate. A format change macOS announces is
+    // picked up directly (see `watchFormat`).
+
+    private static let standardRates: [Double] = [8_000, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000]
+    private var measuredRate: Double?        // set when it differs from the declared rate
+    private var windowStart: UInt64 = 0, windowFrames: Int64 = 0, lastHost: UInt64 = 0
+    private var candidate: Double?, candidateWindows = 0
+    private(set) var rateChanges: [String] = []
+    private var firstHost: UInt64 = 0
+
+    /// For tests: how the Mac's sound arrived, and any rate changes followed.
+    var diagnostics: String {
+        "Mac sound rate: declared \(Int(tapFormat?.sampleRate ?? 0)) Hz; changes followed: "
+            + (rateChanges.isEmpty ? "none" : rateChanges.joined(separator: ", "))
+    }
+
+    private func seconds(_ from: UInt64, _ to: UInt64) -> Double {
+        Double(Int64(to) - Int64(from)) * Self.hostTicksToMs / 1000
+    }
+
+    private func resetRateTracking() {
+        measuredRate = nil; windowStart = 0; windowFrames = 0; candidate = nil; candidateWindows = 0
+    }
+
+    /// Update the rate estimate with one delivery; returns the rate to read it at.
+    private func trackRate(frames: Int, hostTime: UInt64, declared: Double) -> Double {
+        if firstHost == 0 { firstHost = hostTime }
+        // A long silence from Core Audio (the Mac slept, say) isn't evidence of
+        // a different rate: start a fresh window.
+        if lastHost != 0, seconds(lastHost, hostTime) > 0.25 { windowStart = 0 }
+        lastHost = hostTime
+        if windowStart == 0 { windowStart = hostTime; windowFrames = 0 }
+        let span = seconds(windowStart, hostTime)
+        if span >= 0.5 {
+            let measured = Double(windowFrames) / span
+            let snapped = Self.standardRates.min { abs($0 - measured) < abs($1 - measured) }!
+            let current = measuredRate ?? declared
+            if abs(snapped - current) / current > 0.1 {
+                candidateWindows = candidate == snapped ? candidateWindows + 1 : 1
+                candidate = snapped
+                if candidateWindows >= 2 {
+                    measuredRate = snapped == declared ? nil : snapped
+                    rateChanges.append("\(Int(snapped)) Hz at \(String(format: "%.1f", seconds(firstHost, hostTime))) s")
+                    candidate = nil; candidateWindows = 0
+                }
+            } else {
+                candidate = nil; candidateWindows = 0
+            }
+            windowStart = hostTime; windowFrames = 0
+        }
+        windowFrames += Int64(frames)
+        return measuredRate ?? declared
+    }
+
     private func handle(_ input: UnsafePointer<AudioBufferList>, hostTime: UInt64) {
         guard let tapFormat,
-              let buffer = AVAudioPCMBuffer(pcmFormat: tapFormat, bufferListNoCopy: input, deallocator: nil),
-              buffer.frameLength > 0,
-              let samples = converter.convert(buffer) else { return }
+              let probe = AVAudioPCMBuffer(pcmFormat: tapFormat, bufferListNoCopy: input, deallocator: nil),
+              probe.frameLength > 0 else { return }
+        let rate = trackRate(frames: Int(probe.frameLength), hostTime: hostTime, declared: tapFormat.sampleRate)
+        let buffer: AVAudioPCMBuffer
+        if rate == tapFormat.sampleRate {
+            buffer = probe
+        } else {
+            // Same samples, read at the rate they really are.
+            guard let real = AVAudioFormat(commonFormat: tapFormat.commonFormat, sampleRate: rate,
+                                           channels: tapFormat.channelCount, interleaved: tapFormat.isInterleaved),
+                  let b = AVAudioPCMBuffer(pcmFormat: real, bufferListNoCopy: input, deallocator: nil) else { return }
+            buffer = b
+        }
+        guard let samples = converter.convert(buffer) else { return }
         onChunk?(CanonicalAudio.Chunk(samples: samples, hostTime: hostTime))
     }
+
+    /// Re-read the tap's format whenever macOS says it changed.
+    private var formatListener: AudioObjectPropertyListenerBlock?
+
+    private func watchFormat() {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.tapFormat = self.readTapFormat() ?? self.tapFormat
+            self.resetRateTracking()
+            self.rateChanges.append("macOS announced \(Int(self.tapFormat?.sampleRate ?? 0)) Hz")
+        }
+        formatListener = listener
+        AudioObjectAddPropertyListenerBlock(tapID, &addr, queue, listener)
+    }
+
+    private func readTapFormat() -> AVAudioFormat? {
+        var asbd = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(tapID, &addr, 0, nil, &size, &asbd) == noErr else { return nil }
+        // Test-only: pretend the tap declared a wrong rate, to exercise the rate following.
+        if let fake = ProcessInfo.processInfo.environment["INTERCEPT_TEST_TAP_RATE"].flatMap(Double.init) {
+            asbd.mSampleRate = fake
+        }
+        return AVAudioFormat(streamDescription: &asbd)
+    }
+
+    private static let hostTicksToMs: Double = {
+        var info = mach_timebase_info_data_t(); mach_timebase_info(&info)
+        return Double(info.numer) / Double(info.denom) / 1_000_000
+    }()
 
     private static func defaultOutputUID() throws -> String {
         var device = AudioObjectID(kAudioObjectUnknown)
@@ -264,6 +379,9 @@ final class MicrophoneSource {
 final class AudioTrackWriter {
     let input: AVAssetWriterInput
     private var nextFrame: Int64 = 0                 // frames since the session start
+    /// What happened to the sound, in frames: written; thrown away because the
+    /// writer was busy; silence put in for gaps; skipped because it overlapped.
+    private(set) var stats = (written: Int64(0), droppedBusy: Int64(0), silenced: Int64(0), skipped: Int64(0))
     private let tolerance: Int64 = 2_400             // 50 ms at 48 kHz
     private static let formatDescription: CMAudioFormatDescription = {
         var asbd = AudioStreamBasicDescription(
@@ -292,12 +410,14 @@ final class AudioTrackWriter {
             while missing > 0 {
                 let n = Int(min(missing, Int64(CanonicalAudio.sampleRate)))
                 write([Float](repeating: 0, count: n * 2)[...], frames: n, sessionStart: sessionStart)
+                stats.silenced += Int64(n)
                 missing -= Int64(n)
             }
         } else if position < nextFrame - tolerance {
             // The source ran ahead of the host clock: skip what overlaps.
             let skip = Int(min(nextFrame - position, Int64(chunk.frames)))
             samples = samples.dropFirst(skip * 2)
+            stats.skipped += Int64(skip)
         }
         let frames = samples.count / 2
         if frames > 0 { write(samples, frames: frames, sessionStart: sessionStart) }
@@ -306,8 +426,9 @@ final class AudioTrackWriter {
     private func write(_ samples: ArraySlice<Float>, frames: Int, sessionStart: CMTime) {
         let pts = sessionStart + CMTime(value: nextFrame, timescale: CMTimeScale(CanonicalAudio.sampleRate))
         nextFrame += Int64(frames)
-        guard input.isReadyForMoreMediaData, let sb = Self.sampleBuffer(samples, frames: frames, pts: pts) else { return }
-        input.append(sb)
+        guard input.isReadyForMoreMediaData else { stats.droppedBusy += Int64(frames); return }
+        guard let sb = Self.sampleBuffer(samples, frames: frames, pts: pts) else { return }
+        if input.append(sb) { stats.written += Int64(frames) }
     }
 
     private static func sampleBuffer(_ samples: ArraySlice<Float>, frames: Int, pts: CMTime) -> CMSampleBuffer? {

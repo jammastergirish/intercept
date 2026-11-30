@@ -116,6 +116,19 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// For tests: what happened to each sound track, in frames.
+    var audioStats: String {
+        queue.sync {
+            func line(_ name: String, _ t: AudioTrackWriter?) -> String? {
+                guard let s = t?.stats else { return nil }
+                let ms = { (n: Int64) in Int(Double(n) / CanonicalAudio.sampleRate * 1000) }
+                return "\(name): written \(ms(s.written)) ms, dropped while busy \(ms(s.droppedBusy)) ms, silence added \(ms(s.silenced)) ms, skipped \(ms(s.skipped)) ms"
+            }
+            return ([line("Mac sound", systemTrack), line("Mic", micTrack)].compactMap { $0 }
+                    + [systemSource?.diagnostics ?? lastSystemDiagnostics].compactMap { $0 }).joined(separator: "\n")
+        }
+    }
+
     /// True while the display is off and only sound is being recorded.
     var isVideoPaused: Bool { lock.withLock { _videoPaused } }
 
@@ -301,7 +314,11 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// The Mac-sound diagnostics, kept after the source is stopped.
+    private var lastSystemDiagnostics: String?
+
     private func stopAudio() {
+        lastSystemDiagnostics = systemSource?.diagnostics
         systemSource?.stop(); systemSource = nil
         micSource?.stop(); micSource = nil
     }

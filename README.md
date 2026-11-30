@@ -98,6 +98,14 @@ one video track and a lossless audio track per sound source. When you stop, it c
 without re-encoding and mixes the two audio tracks into one AAC track. If the
 mixing step fails, Intercept keeps the un-mixed `.mov` so nothing is lost.
 
+**Following the real sample rate.** During a video call, the app's echo
+cancellation can make macOS deliver the Mac's sound at a lower rate (24 kHz has
+been seen) while still declaring 48 kHz. Intercept counts the samples that
+actually arrive against the clock, and if that disagrees with the declared rate
+for a second it switches to the real rate, so the other side of a Meet or Zoom
+call doesn't come out sped-up and chopped. A format change macOS announces is
+picked up directly.
+
 **Crash safety.** The temporary file is written in 10-second fragments, so if
 the app crashes, is force-quit or the Mac loses power, everything up to the last
 10-second mark still plays. Next time Intercept opens, it finishes any leftover

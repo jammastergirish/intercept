@@ -155,13 +155,16 @@ enum SelfTest {
                     peakIn = max(peakIn, l.input); peakOut = max(peakOut, l.output)
                 }
                 _ = try await session.stop()
+                let stats = session.audioStats
                 try await Mixdown.run(raw: raw, to: out, fileType: settings.fileType)
-                try? FileManager.default.removeItem(at: raw)
+                // `--keep-raw`: keep the unmixed capture (separate sound tracks) for analysis.
+                if !CommandLine.arguments.contains("--keep-raw") { try? FileManager.default.removeItem(at: raw) }
 
                 let asset = AVURLAsset(url: out)
                 let dur = try await asset.load(.duration).seconds
                 var lines = ["selftest OK: \(out.path)", String(format: "duration %.2f s, peak in %.3f, peak out %.3f, displays %d, video %.0fx%.0f", dur, peakIn, peakOut, session.displayCount, session.videoSize.width, session.videoSize.height)]
                 lines.append("unexpected stop: \(stopError), display went away \(session.videoInterruptions) time(s)")
+                lines.append(stats)
                 for t in try await asset.load(.tracks) {
                     let size = try await t.load(.naturalSize)
                     lines.append("track \(t.mediaType.rawValue) \(Int(size.width))x\(Int(size.height))")
